@@ -1,5 +1,6 @@
 // stdlib
 #include <assert.h>
+#include <cstdint>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,14 @@
 // C++
 #include <vector>
 
-const size_t k_max_msg = 4096;
+const size_t k_max_msg = 32 << 20;
+
+struct Buffer {
+  uint8_t *buffer_begin;
+  uint8_t *buffer_end;
+  uint8_t *data_begin;
+  uint8_t *data_end;
+};
 
 struct Conn {
   int fd = -1;
@@ -26,9 +34,10 @@ struct Conn {
   bool want_write = false;
   bool want_close = false;
 
-  std::vector<uint8_t> incoming; //data to be parsed by application
-  std::vector<uint8_t> outgoing; //data from the application
+  Buffer *incoming; //data to be parsed by application
+  Buffer *outgoing; //data from the application
 };
+
 
 static void msg(const char *msg) {
     fprintf(stderr, "%s\n", msg);
@@ -44,12 +53,47 @@ static void fd_set_nb(int fd) {
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 }
 
-static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
-  buf.insert(buf.end(), data, data + len);
+static void buf_append(struct Buffer *buf, const uint8_t *data, size_t len) {
+  size_t free_back = buf->buffer_end - buf->data_end;
+  if(free_back >= len) {
+    memcpy(buf->data_end, data, len);
+    buf->data_end += len;
+    return;
+  }
+
+  size_t data_size = buf->data_end - buf->data_begin;
+  size_t free_front = buf->data_begin - buf->buffer_begin;
+
+  if(free_front + free_back >= len) {
+    memmove(buf->buffer_begin, buf->data_begin, data_size);
+    buf->data_begin = buf->buffer_begin;
+    buf->data_end = buf->data_begin + data_size;
+
+    memcpy(buf->data_end, data, len);
+    buf->data_end += len;
+    return;
+  }
+
+  size_t capacity = buf->buffer_end - buf->buffer_begin;
+  size_t need = data_size + len;
+  size_t new_capacity = std::max(capacity * 2, need);
+
+  uint8_t *new_buf = new uint8_t[new_capacity];
+  memcpy(new_buf, buf->data_begin, data_size);
+
+  delete[] buf->buffer_begin;
+
+  buf->buffer_begin = new_buf;
+  buf->buffer_end = new_buf + new_capacity;
+  buf->data_begin = new_buf;
+  buf->data_end = new_buf + data_size;
+
+  memcpy(buf->data_end, data, len);
+  buf->data_end += len;
 }
 
-static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
-  buf.erase(buf.begin(), buf.begin() + n);
+static void buf_consume(struct Buffer *buf, size_t n) {
+  buf->data_begin += n;
 }
 
 static Conn *handle_accept(int fd) {
@@ -64,35 +108,36 @@ static Conn *handle_accept(int fd) {
   Conn *conn = new Conn();
   conn->fd = connfd;
   conn->want_read = true;
+  conn->incoming = new Buffer{};
+  conn->outgoing = new Buffer{};
   return conn;
 }
 
 static bool try_one_request(Conn *conn) {
-  if(conn->incoming.size() < 4) {
+  Buffer *in = conn->incoming;
+  Buffer *out = conn->outgoing;
+  if(in->data_end - in->data_begin < 4) {
     return false;
   }
 
   uint32_t len = 0;
-  memcpy(&len, conn->incoming.data(), 4);
+  memcpy(&len, in->data_begin, 4);
   if(len > k_max_msg) {
     conn->want_close = true;
     return false;
   }
 
-  if(4 + len > conn->incoming.size()) {
+  if(4 + len > in->data_end - in->data_begin) {
     return false;
   }
 
-  const uint8_t *request = &conn->incoming[4];
+  const uint8_t *request = in->data_begin;
 
-//
-//
-//
-//
-  buf_append(conn->outgoing, (const uint8_t *)&len, 4);
-  buf_append(conn->outgoing, request, len);
+  buf_append(out, (const uint8_t *)&len, 4);
+  buf_append(out, request + 4, len);
 
-  buf_consume(conn->incoming, 4 + len);
+  buf_consume(in, 4 + len);
+  
   return true;
 }
 
@@ -108,6 +153,28 @@ static void do_something(int connfd) {
     char wbuf[] = "world";
     write(connfd, wbuf, strlen(wbuf));
 }
+
+static void handle_write(Conn *conn) {
+  Buffer *out = conn->outgoing;
+  assert(out->data_end - out->data_begin > 0);
+
+  ssize_t rv = write(conn->fd, out->data_begin, out->data_end - out->data_begin);
+  if(rv < 0 && errno == EAGAIN) {
+    return;
+  }
+
+  if(rv < 0) {
+    conn->want_close = true;
+    return;
+  }
+  buf_consume(out, (size_t)rv);
+  
+  if(out->data_end - out->data_begin == 0) {
+    conn->want_read = true;
+    conn->want_write = false;
+  }
+}
+
 static void handle_read(Conn *conn) {
   uint8_t buf[64 * 1024];
   ssize_t rv = read(conn->fd, buf, sizeof(buf));
@@ -117,27 +184,14 @@ static void handle_read(Conn *conn) {
     return;
   }
   buf_append(conn->incoming, buf, (size_t)rv);
-  try_one_request(conn);
+  while(try_one_request(conn)) {}
 
-  if(conn->outgoing.size() > 0) {
+  Buffer *out = conn->outgoing;
+  if(out->data_end - out->data_begin > 0) {
     conn->want_read = false;
     conn->want_write = true;
-  }
-}
 
-static void handle_write(Conn *conn) {
-  assert(conn->outgoing.size() > 0);
-
-  ssize_t rv = write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
-  if(rv < 0) {
-    conn->want_close = true;
-    return;
-  }
-  buf_consume(conn->outgoing, (size_t)rv);
-  
-  if(conn->outgoing.size() == 0) {
-    conn->want_read = true;
-    conn->want_write = false;
+    return handle_write(conn);
   }
 }
 

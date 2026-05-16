@@ -1,5 +1,4 @@
-#include <cstddef>
-#include <cstdint>
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,10 +8,9 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/ip.h>
-#include <assert.h>
-
-
-const size_t k_max_msg = 4096;
+#include <string>
+#include <vector>
+const size_t k_max_msg = 32 << 20;
 
 static void msg(const char *msg) {
     fprintf(stderr, "%s\n", msg);
@@ -24,7 +22,7 @@ static void die(const char *msg) {
     abort();
 }
 
-static int32_t read_full(int fd, char *buf, size_t n){
+static int32_t read_full(int fd, uint8_t *buf, size_t n){
   while(n > 0) {
     ssize_t rv = read(fd, buf, n);
     if(rv <= 0){
@@ -39,7 +37,7 @@ static int32_t read_full(int fd, char *buf, size_t n){
   return 0;
 }
 
-static int32_t write_full(int fd, const char *buf, size_t n){
+static int32_t write_full(int fd, const uint8_t *buf, size_t n){
   while(n > 0) {
     ssize_t rv = write(fd, buf, n);
     if(rv <= 0){
@@ -52,39 +50,50 @@ static int32_t write_full(int fd, const char *buf, size_t n){
   return 0;
 }
 
-static int32_t query(int fd, const char *text) {
-  uint32_t len = (uint32_t)strlen(text);
-  if(len > k_max_msg) {
-    return -1;
-  }
 
-  char wbuf[4 + k_max_msg];
-  memcpy(wbuf, &len, 4);
-  memcpy(&wbuf[4], text, len);
-  if(int32_t err = write_full(fd, wbuf, 4 + len)) {
-    return err;
-  }
+static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
+  buf.insert(buf.end(), data, data + len);
+}
 
-  char rbuf[4 + k_max_msg];
+static int32_t send_req(int fd,const uint8_t *text, size_t len) {
+  if(len > k_max_msg) return -1;
+
+  std::vector<uint8_t> wbuf;
+  buf_append(wbuf, (const uint8_t*)&len, 4);
+  buf_append(wbuf, text, len);
+
+  return write_full(fd, wbuf.data(), wbuf.size()); 
+}
+
+static int32_t read_res(int fd) {
+  std::vector<uint8_t> rbuf;
+  rbuf.resize(4);
   errno = 0;
-  int32_t err = read_full(fd, rbuf, 4);
+  int32_t err = read_full(fd, &rbuf[0], 4);
   if(err) {
-    msg(err == 0 ? "EOF" : "read() error");
+    if(errno == 0) {
+      msg("EOF");
+    } else {
+      msg("Read() Error");
+    }
     return err;
   }
-  memcpy(&len, rbuf, 4);
+
+  uint32_t len = 0;
+  memcpy(&len, rbuf.data(), 4);
   if(len > k_max_msg) {
-    msg("too long");
+    msg("Message too long");
     return -1;
   }
 
+  rbuf.resize(4 + len);
   err = read_full(fd, &rbuf[4], len);
   if(err) {
     msg("read() error");
     return err;
-  } 
+  }
 
-  printf("server says: %.*s\n", len, &rbuf[4]);
+  printf("len:%u data:%.*s\n", len, len < 100 ? len : 100, &rbuf[4]);
   return 0;
 }
 int main() {
@@ -102,25 +111,22 @@ int main() {
         die("connect");
     }
 
-//    char msg[] = "hello";
-//    write(fd, msg, strlen(msg));
+    std::vector<std::string> query_list = {
+      "hello1", "hello2", "hello3", std::string(k_max_msg, 'z'), "hello5"
+    };
 
-//    char rbuf[64] = {};
-//    ssize_t n = read(fd, rbuf, sizeof(rbuf) - 1);
-//    if (n < 0) {
-//        die("read");
-//    }
-//    printf("server says: %s\n", rbuf);
-
-    int32_t err = query(fd, "hello1");
-    if(err) {
-      goto L_DONE;
+    for(const std::string &s: query_list) {
+      int32_t err = send_req(fd, (uint8_t *)s.data(), s.size());
+      if(err){
+        goto L_DONE;
+      }
     }
-    err = query(fd, "Hello2");
-    if(err) {
-      goto L_DONE;
+    for(size_t i = 0; i < query_list.size(); ++i) {
+      int32_t err = read_res(fd);
+      if(err) {
+        goto L_DONE;
+      }
     }
-
 L_DONE:
     close(fd);
     return 0;
