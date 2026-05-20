@@ -1,5 +1,6 @@
 // stdlib
 #include <assert.h>
+#include <cstdint>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +16,12 @@
 // C++
 #include <string>
 #include <vector>
-#include <map>
+#include "hashtable.h"
 
 const size_t k_max_msg = 32 << 20;
+
+#define container_of(ptr, T, member) \
+    ((T *)( (char *)ptr - offsetof(T, member) ))
 
 struct Buffer {
   uint8_t *buffer_begin;
@@ -35,6 +39,16 @@ struct Conn {
 
   Buffer *incoming; //data to be parsed by application
   Buffer *outgoing; //data from the application
+};
+
+static struct {
+  HMap db;
+} g_data;
+
+struct Entry {
+  struct HNode node;
+  std::string key;
+  std::string value;
 };
 
 enum {
@@ -167,21 +181,68 @@ static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::stri
   return 0;
 }
 
-static std::map<std::string, std::string> g_data;
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+  struct Entry *le = container_of(lhs, struct Entry, node);
+  struct Entry *re = container_of(rhs, struct Entry, node);
+  return le->key == re->key;
+}
+
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+  uint32_t h = 0x811C9DC5;
+  for(size_t i = 0; i < len; i++){
+    h = (h + data[i]) * 0x01000193;
+  }
+  return h;
+}
+
+static void do_get(std::vector<std::string> &cmd, Response &out) {
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  if(!node) {
+    out.status = RES_NX;
+    return;
+  }
+  const std::string &val = container_of(node, Entry, node)->value;
+  assert(val.size() <= k_max_msg);
+  out.data.assign(val.begin(), val.end());
+}
+
+static void do_set(std::vector<std::string> &cmd, Response &) {
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  
+  if(node) {
+    container_of(node, Entry, node)->value.swap(cmd[2]);
+  } else {
+    Entry *ent = new Entry();
+    ent->key.swap(key.key);
+    ent->node.hcode = key.node.hcode;
+    ent->value.swap(cmd[2]);
+    hm_insert(&g_data.db, &ent->node);
+  }
+}
+
+static void do_del(std::vector<std::string> &cmd, Response &) {
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  HNode *node = hm_delete(&g_data.db, &key.node, &entry_eq);
+  if(node) {
+    delete container_of(node, Entry, node);
+  }
+}
 
 static void do_request(std::vector<std::string> &cmd, Response &out) {
   if(cmd.size() == 2 && cmd[0] == "get") {
-    auto it = g_data.find(cmd[1]);
-    if(it == g_data.end()) {
-      out.status = RES_NX;
-      return;
-    }
-    const std::string &val = it->second;
-    out.data.assign(val.begin(), val.end());
+    do_get(cmd, out);
   } else if(cmd.size() == 3 && cmd[0] == "set") {
-    g_data[cmd[1]] = cmd[2];
+    do_set(cmd, out);
   } else if(cmd.size() == 2 && cmd[0] == "del") {
-    g_data.erase(cmd[1]);
+    do_del(cmd, out);
   } else {
     out.status = RES_ERR;
   }
@@ -369,23 +430,6 @@ int main() {
     std::vector<Conn *> fd2conn;
     std::vector<struct pollfd> poll_args;
 
-    // while (true) {
-    //     struct sockaddr_in client_addr = {};
-    //     socklen_t addrlen = sizeof(client_addr);
-    //     int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen);
-    //     if (connfd < 0) {
-    //         continue;  
-    //     }
-    //
-    //     while(true) {
-    //       int32_t err = one_request(connfd);
-    //       if(err) {
-    //         break;
-    //       }
-    //     }
-    //     close(connfd);
-    // }
-    
     while(true) {
       poll_args.clear();
       struct pollfd pfd = {fd, POLLIN, 0};
